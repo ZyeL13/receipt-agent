@@ -72,7 +72,7 @@ def fetch_evidence(repo: str, ref: str) -> dict:
     """repo = owner/name; ref = PR number or commit SHA."""
     ev: dict = {"repo": repo, "ref": ref}
     parts = (repo or "").split("/")
-    if len(parts) != 2 or not all(re.fullmatch(r"[A-Za-z0-9][\w.-]*", x) for x in parts):
+    if len(parts) != 2 or not all(re.fullmatch(r"[\w.-]+", x) and x not in (".", "..") for x in parts):
         ev["error"] = "repo must look like owner/name"
         return ev
     owner, name = (quote(x, safe="") for x in parts)
@@ -83,13 +83,15 @@ def fetch_evidence(repo: str, ref: str) -> dict:
     sha = None
     if ref.isdigit():
         pr, err, status = gw_get("github", f"{repo_path}/pulls/{ref}")
-        if pr:
+        if isinstance(pr, dict):
             ev["pr_state"] = pr.get("state")
             ev["pr_merged"] = bool(pr.get("merged"))
             ev["pr_title"] = pr.get("title")
-            ev["pr_base"] = (pr.get("base") or {}).get("ref")
+            ev["pr_base"] = (pr.get("base") if isinstance(pr.get("base"), dict) else {}).get("ref")
             ev["pr_merged_at"] = pr.get("merged_at")
-            sha = (pr.get("head") or {}).get("sha")
+            sha = (pr.get("head") if isinstance(pr.get("head"), dict) else {}).get("sha")
+            if not isinstance(sha, str):
+                sha = None
             ev["commit_exists"] = bool(sha)
         elif status == 404:
             ev["error"] = "PR not found"
@@ -98,10 +100,11 @@ def fetch_evidence(repo: str, ref: str) -> dict:
             ev["error"] = f"PR fetch failed: {err}"
     elif re.fullmatch(r"[0-9a-fA-F]{7,40}", ref or ""):
         commit, err, status = gw_get("github", f"{repo_path}/commits/{quote(ref, safe='')}")
-        if commit:
+        if isinstance(commit, dict):
             ev["commit_exists"] = True
-            sha = commit.get("sha")
-            ev["commit_message"] = (commit.get("commit") or {}).get("message", "")[:200]
+            sha = commit.get("sha") if isinstance(commit.get("sha"), str) else None
+            inner = commit.get("commit") if isinstance(commit.get("commit"), dict) else {}
+            ev["commit_message"] = str(inner.get("message") or "")[:200]
         elif status == 404:
             ev["commit_exists"] = False
             ev["error"] = "commit not found"
@@ -112,7 +115,7 @@ def fetch_evidence(repo: str, ref: str) -> dict:
         return ev
     if sha:
         ev["sha"] = sha
-        runs, total, complete = [], None, False
+        runs, total, complete, seen_ids = [], None, False, set()
         for page in range(1, 21):
             data, err, _ = gw_get(
                 "github",
@@ -121,17 +124,31 @@ def fetch_evidence(repo: str, ref: str) -> dict:
             if not isinstance(data, dict):
                 ev["check_runs_error"] = err
                 break
-            total = data.get("total_count", total)
-            batch = data.get("check_runs") or []
+            page_total = data.get("total_count")
+            if not isinstance(page_total, int) or isinstance(page_total, bool) \
+                    or page_total < 0 or (total is not None and page_total != total):
+                ev["check_runs_error"] = "inconsistent total_count"
+                break
+            total = page_total
+            batch = data.get("check_runs")
+            if not isinstance(batch, list) or not all(isinstance(r, dict) for r in batch):
+                ev["check_runs_error"] = "malformed check_runs"
+                break
+            ids = [r.get("id") for r in batch]
+            if any(not isinstance(i, int) or isinstance(i, bool) for i in ids) \
+                    or len(set(ids)) != len(ids) or seen_ids & set(ids):
+                ev["check_runs_error"] = "duplicate or unidentified check runs"
+                break
+            seen_ids.update(ids)
             runs.extend(batch)
-            if total is not None and len(runs) >= total:
+            if len(runs) == total:
                 complete = True
                 break
-            if not batch:
-                complete = total is not None and len(runs) >= total
+            if len(runs) > total or not batch:
+                ev["check_runs_error"] = "check-run count does not match total"
                 break
         ev["check_runs"] = [
-            {"name": r.get("name"), "conclusion": r.get("conclusion"),
+            {"id": r.get("id"), "name": r.get("name"), "conclusion": r.get("conclusion"),
              "status": r.get("status")}
             for r in runs if isinstance(r, dict)
         ]
@@ -193,11 +210,15 @@ def pinecone_duplicate(claim: str) -> dict | None:
          "fields": ["claim"]}).encode())
     if err or not data:
         return None
-    hits = (data.get("result") or {}).get("hits") or []
-    if hits and hits[0].get("_score", 0) >= 0.8:
-        return {"id": hits[0]["_id"], "score": round(hits[0]["_score"], 3),
-                "claim": (hits[0].get("fields") or {}).get("claim", ""),
-                "source": "pinecone"}
+    result = data.get("result") if isinstance(data.get("result"), dict) else {}
+    hits = result.get("hits") if isinstance(result.get("hits"), list) else []
+    hit = hits[0] if hits and isinstance(hits[0], dict) else None
+    if hit and isinstance(hit.get("_score"), (int, float)) \
+            and not isinstance(hit.get("_score"), bool) and hit["_score"] >= 0.8 \
+            and isinstance(hit.get("_id"), str):
+        fields = hit.get("fields") if isinstance(hit.get("fields"), dict) else {}
+        return {"id": hit["_id"], "score": round(hit["_score"], 3),
+                "claim": str(fields.get("claim") or ""), "source": "pinecone"}
     return None
 
 
@@ -257,7 +278,8 @@ def render(result_html: str = "") -> bytes:
     ok, msg = LEDGER.verify()
     rows = []
     for e in reversed(LEDGER.entries()[-10:]):
-        v = str((e.get("verdict") or {}).get("verdict", "UNKNOWN"))
+        verdict_obj = e.get("verdict") if isinstance(e.get("verdict"), dict) else {}
+        v = str(verdict_obj.get("verdict") or "UNKNOWN")
         rows.append(
             f"<div class=receipt><b class='{html.escape(v.split()[0])}'>{html.escape(v)}</b> "
             f"{html.escape(str(e.get('claim', ''))[:90])} "
@@ -286,13 +308,19 @@ class Handler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get("Content-Length", 0))
         except ValueError:
-            length = 0
+            self.send_response(400); self.end_headers()
+            self.wfile.write(b"bad Content-Length")
+            return
         if length < 0 or length > 65536:
             self.send_response(413); self.end_headers()
             self.wfile.write(b"request too large")
             return
         form = parse_qs(self.rfile.read(length).decode("utf-8", "replace"))
         get = lambda k: (form.get(k) or [""])[0].strip()  # noqa: E731
+        if not get("claim").strip():
+            self.send_response(400); self.end_headers()
+            self.wfile.write(b"claim required")
+            return
         out = audit(get("claim")[:2000], get("claim_type"), get("repo")[:200], get("ref")[:100])
         v = out["verdict"]["verdict"]
         checks = "".join(
