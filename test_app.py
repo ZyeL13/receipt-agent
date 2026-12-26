@@ -7,13 +7,15 @@ import app
 class FetchEvidenceTests(unittest.TestCase):
     def test_pagination_collects_all_check_runs(self):
         pages = {
-            1: {"total_count": 101, "check_runs": [{"conclusion": "success"}] * 100},
-            2: {"total_count": 101, "check_runs": [{"conclusion": "failure"}]},
+            1: {"total_count": 101, "check_runs": [
+                {"id": i, "conclusion": "success"} for i in range(100)]},
+            2: {"total_count": 101, "check_runs": [{"id": 100, "conclusion": "failure"}]},
         }
         def fake(provider, path):
             if "/pulls/" in path:
                 return {"state": "closed", "merged": True, "title": "t",
-                        "base": {"ref": "main"}, "head": {"sha": "abc1234"}}, None, 200
+                        "base": {"ref": "main"}, "head": {"sha": "abc1234"},
+                        "merged_at": "2026-12-26T12:00:00Z"}, None, 200
             if "check-runs" in path:
                 page = int(path.rsplit("page=", 1)[1])
                 return pages[page], None, 200
@@ -40,6 +42,20 @@ class FetchEvidenceTests(unittest.TestCase):
         with patch.object(app, "gw_get", fake):
             ev = app.fetch_evidence("o/r", "12")
         self.assertFalse(ev["commit_exists"])
+
+    def test_duplicate_pages_not_complete(self):
+        def fake(provider, path):
+            if "/pulls/" in path:
+                return {"state": "closed", "merged": True, "title": "t",
+                        "base": {"ref": "main"}, "head": {"sha": "abc1234"},
+                        "merged_at": "2026-12-26T12:00:00Z"}, None, 200
+            if "check-runs" in path:
+                return {"total_count": 101, "check_runs": [
+                    {"id": i, "conclusion": "success"} for i in range(100)]}, None, 200
+            return {"default_branch": "main"}, None, 200
+        with patch.object(app, "gw_get", fake):
+            ev = app.fetch_evidence("o/r", "12")
+        self.assertFalse(ev["check_runs_complete"])
 
     def test_traversal_repo_rejected(self):
         ev = app.fetch_evidence("../..", "12")
