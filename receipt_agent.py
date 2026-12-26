@@ -7,7 +7,9 @@ keeps a hash-chained receipt ledger. Stdlib only, runs anywhere.
 from __future__ import annotations
 
 import fcntl
+import datetime
 import hashlib
+import re
 import json
 import os
 import threading
@@ -21,6 +23,21 @@ NEEDS_EVIDENCE = "NEEDS EVIDENCE"
 REJECTED = "REJECTED"
 
 CLAIM_TYPES = ("tests_pass", "bug_fixed", "shipped")
+
+
+def _valid_branch(value) -> bool:
+    return isinstance(value, str) and bool(
+        re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", value)) and ".." not in value
+
+
+def _valid_merged_at(value) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return True
+    except ValueError:
+        return False
 _NON_FAILING = {"success", "neutral", "skipped"}
 _FAILING = {"failure", "timed_out", "cancelled", "action_required", "startup_failure"}
 
@@ -97,12 +114,11 @@ def evaluate(claim_type: str, evidence: dict | None) -> Verdict:
     if claim_type in ("bug_fixed", "shipped"):
         if pr_merged is True and pr_state != "closed":
             checks.append(Check("pr_merged", "missing", "PR state not established closed"))
-        elif pr_merged is True and not evidence.get("pr_merged_at"):
-            checks.append(Check("pr_merged", "missing", "merge time not established"))
+        elif pr_merged is True and not _valid_merged_at(evidence.get("pr_merged_at")):
+            checks.append(Check("pr_merged", "missing", "merge time not valid"))
         elif pr_merged is True and not (
-                isinstance(evidence.get("pr_base"), str) and evidence["pr_base"]
-                and isinstance(evidence.get("default_branch"), str)
-                and evidence["default_branch"]):
+                _valid_branch(evidence.get("pr_base"))
+                and _valid_branch(evidence.get("default_branch"))):
             checks.append(Check("pr_merged", "missing",
                                 "base/default branch not established"))
         elif pr_merged is True and evidence["pr_base"] != evidence["default_branch"]:
