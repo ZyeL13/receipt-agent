@@ -1,0 +1,168 @@
+"""Receipt Agent core: deterministic, fail-closed claim verification.
+
+No LLM decides a verdict. Evidence comes from connectors (GitHub/Box/
+Pinecone) at the edges; this module only judges structured evidence and
+keeps a hash-chained receipt ledger. Stdlib only, runs anywhere.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+ACCEPTED = "ACCEPTED"
+NEEDS_EVIDENCE = "NEEDS EVIDENCE"
+REJECTED = "REJECTED"
+
+CLAIM_TYPES = ("tests_pass", "bug_fixed", "shipped")
+_PASSING = {"success", "neutral", "skipped"}
+_FAILING = {"failure", "timed_out", "cancelled", "action_required", "startup_failure"}
+
+
+def canonical(obj) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def sha256_hex(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+@dataclass
+class Check:
+    name: str
+    status: str  # pass | fail | missing
+    detail: str
+
+
+@dataclass
+class Verdict:
+    verdict: str
+    checks: list[Check] = field(default_factory=list)
+
+    def to_dict(self):
+        return {"verdict": self.verdict,
+                "checks": [c.__dict__ for c in self.checks]}
+
+
+def _check_runs(evidence: dict, checks: list[Check]) -> None:
+    runs = evidence.get("check_runs")
+    if not runs:
+        checks.append(Check("check_runs", "missing", "no CI check runs in evidence"))
+        return
+    conclusions = [str(r.get("conclusion", "")).lower() for r in runs]
+    failed = [c for c in conclusions if c in _FAILING]
+    unknown = [c for c in conclusions if c not in _PASSING and c not in _FAILING]
+    if failed:
+        checks.append(Check("check_runs", "fail", f"failing checks: {sorted(set(failed))}"))
+    elif unknown:
+        checks.append(Check("check_runs", "missing", f"checks not finished: {sorted(set(unknown))}"))
+    else:
+        checks.append(Check("check_runs", "pass", f"{len(conclusions)} check(s) passing"))
+
+
+def evaluate(claim_type: str, evidence: dict | None) -> Verdict:
+    """Judge one claim. Missing evidence never becomes ACCEPTED."""
+    checks: list[Check] = []
+    if claim_type not in CLAIM_TYPES:
+        return Verdict(REJECTED, [Check("claim_type", "fail", f"unknown claim type: {claim_type}")])
+    if not evidence:
+        return Verdict(NEEDS_EVIDENCE, [Check("evidence", "missing", "no evidence supplied")])
+
+    if evidence.get("commit_exists") is True:
+        checks.append(Check("commit", "pass", "referenced commit exists"))
+    elif evidence.get("commit_exists") is False:
+        checks.append(Check("commit", "fail", "referenced commit does not exist"))
+    else:
+        checks.append(Check("commit", "missing", "commit existence not verified"))
+
+    pr_state = str(evidence.get("pr_state", "")).lower()
+    pr_merged = evidence.get("pr_merged")
+    if claim_type in ("bug_fixed", "shipped"):
+        if pr_merged is True:
+            checks.append(Check("pr_merged", "pass", "pull request merged"))
+        elif pr_state == "closed" and pr_merged is False:
+            checks.append(Check("pr_merged", "fail", "pull request closed without merging"))
+        elif pr_state == "open":
+            checks.append(Check("pr_merged", "missing", "pull request still open"))
+        else:
+            checks.append(Check("pr_merged", "missing", "merge state not verified"))
+
+    _check_runs(evidence, checks)
+
+    if any(c.status == "fail" for c in checks):
+        return Verdict(REJECTED, checks)
+    if any(c.status == "missing" for c in checks):
+        return Verdict(NEEDS_EVIDENCE, checks)
+    return Verdict(ACCEPTED, checks)
+
+
+def _tokens(text: str) -> set[str]:
+    return set(re.findall(r"[a-z0-9]+", text.lower()))
+
+
+def similarity(a: str, b: str) -> float:
+    """Local duplicate signal; Pinecone replaces this when connected."""
+    ta, tb = _tokens(a), _tokens(b)
+    if not ta or not tb:
+        return 0.0
+    return len(ta & tb) / len(ta | tb)
+
+
+class Ledger:
+    """Append-only hash-chained receipts (JSONL). Tamper breaks verify()."""
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+
+    def entries(self) -> list[dict]:
+        if not self.path.exists():
+            return []
+        return [json.loads(line) for line in self.path.read_text().splitlines() if line.strip()]
+
+    def append(self, claim: str, claim_type: str, evidence: dict, verdict: Verdict,
+               duplicate_of: str | None = None) -> dict:
+        prev = self.entries()
+        prev_hash = prev[-1]["hash"] if prev else "0" * 64
+        entry = {
+            "id": sha256_hex(prev_hash + canonical({"claim": claim, "t": time.time()}))[:16],
+            "ts": int(time.time()),
+            "claim": claim,
+            "claim_type": claim_type,
+            "evidence": evidence,
+            "evidence_hash": sha256_hex(canonical(evidence)),
+            "verdict": verdict.to_dict(),
+            "duplicate_of": duplicate_of,
+            "prev_hash": prev_hash,
+        }
+        entry["hash"] = sha256_hex(prev_hash + canonical(entry))
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.path.open("a", encoding="utf-8") as fh:
+            fh.write(canonical(entry) + "\n")
+        return entry
+
+    def verify(self) -> tuple[bool, str]:
+        prev_hash = "0" * 64
+        for i, entry in enumerate(self.entries()):
+            if entry.get("prev_hash") != prev_hash:
+                return False, f"entry {i}: prev_hash mismatch"
+            stored = entry.get("hash")
+            body = {k: v for k, v in entry.items() if k != "hash"}
+            if sha256_hex(prev_hash + canonical(body)) != stored:
+                return False, f"entry {i}: hash mismatch (tampered)"
+            if sha256_hex(canonical(entry.get("evidence", {}))) != entry.get("evidence_hash"):
+                return False, f"entry {i}: evidence hash mismatch"
+            prev_hash = stored
+        return True, f"chain valid, {len(self.entries())} receipt(s)"
+
+    def find_duplicate(self, claim: str, threshold: float = 0.8) -> dict | None:
+        best, best_score = None, 0.0
+        for entry in self.entries():
+            score = similarity(claim, entry.get("claim", ""))
+            if score > best_score:
+                best, best_score = entry, score
+        if best is not None and best_score >= threshold:
+            return {"id": best["id"], "score": round(best_score, 3), "claim": best["claim"]}
+        return None
