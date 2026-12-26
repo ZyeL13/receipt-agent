@@ -6,8 +6,11 @@ keeps a hash-chained receipt ledger. Stdlib only, runs anywhere.
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
+import os
+import threading
 import re
 import time
 from dataclasses import dataclass, field
@@ -18,7 +21,8 @@ NEEDS_EVIDENCE = "NEEDS EVIDENCE"
 REJECTED = "REJECTED"
 
 CLAIM_TYPES = ("tests_pass", "bug_fixed", "shipped")
-_PASSING = {"success", "neutral", "skipped"}
+_PASSING = {"success"}
+_NON_FAILING = {"success", "neutral", "skipped"}
 _FAILING = {"failure", "timed_out", "cancelled", "action_required", "startup_failure"}
 
 
@@ -49,18 +53,26 @@ class Verdict:
 
 def _check_runs(evidence: dict, checks: list[Check]) -> None:
     runs = evidence.get("check_runs")
-    if not runs:
+    if not isinstance(runs, list) or not runs or not all(isinstance(r, dict) for r in runs):
         checks.append(Check("check_runs", "missing", "no CI check runs in evidence"))
         return
-    conclusions = [str(r.get("conclusion", "")).lower() for r in runs]
+    if evidence.get("check_runs_complete") is not True:
+        checks.append(Check("check_runs", "missing",
+                            "check-run set incomplete (pagination not exhausted)"))
+        return
+    conclusions = [str(r.get("conclusion") or "").lower() for r in runs]
     failed = [c for c in conclusions if c in _FAILING]
-    unknown = [c for c in conclusions if c not in _PASSING and c not in _FAILING]
+    unknown = [c for c in conclusions if c not in _NON_FAILING and c not in _FAILING]
     if failed:
         checks.append(Check("check_runs", "fail", f"failing checks: {sorted(set(failed))}"))
     elif unknown:
         checks.append(Check("check_runs", "missing", f"checks not finished: {sorted(set(unknown))}"))
+    elif "success" not in conclusions:
+        checks.append(Check("check_runs", "missing",
+                            "no successful check (all skipped/neutral, nothing ran)"))
     else:
-        checks.append(Check("check_runs", "pass", f"{len(conclusions)} check(s) passing"))
+        checks.append(Check("check_runs", "pass",
+                            f"{conclusions.count('success')} check(s) passing"))
 
 
 def evaluate(claim_type: str, evidence: dict | None) -> Verdict:
@@ -68,7 +80,7 @@ def evaluate(claim_type: str, evidence: dict | None) -> Verdict:
     checks: list[Check] = []
     if claim_type not in CLAIM_TYPES:
         return Verdict(REJECTED, [Check("claim_type", "fail", f"unknown claim type: {claim_type}")])
-    if not evidence:
+    if not isinstance(evidence, dict) or not evidence:
         return Verdict(NEEDS_EVIDENCE, [Check("evidence", "missing", "no evidence supplied")])
 
     if evidence.get("commit_exists") is True:
@@ -81,7 +93,14 @@ def evaluate(claim_type: str, evidence: dict | None) -> Verdict:
     pr_state = str(evidence.get("pr_state", "")).lower()
     pr_merged = evidence.get("pr_merged")
     if claim_type in ("bug_fixed", "shipped"):
-        if pr_merged is True:
+        if pr_merged is True and pr_state == "open":
+            checks.append(Check("pr_merged", "missing", "contradictory PR state"))
+        elif pr_merged is True and evidence.get("pr_base") and \
+                evidence.get("default_branch") and \
+                evidence["pr_base"] != evidence["default_branch"]:
+            checks.append(Check("pr_merged", "missing",
+                                f"merged into {evidence['pr_base']}, not default branch"))
+        elif pr_merged is True:
             checks.append(Check("pr_merged", "pass", "pull request merged"))
         elif pr_state == "closed" and pr_merged is False:
             checks.append(Check("pr_merged", "fail", "pull request closed without merging"))
@@ -114,16 +133,43 @@ def similarity(a: str, b: str) -> float:
 class Ledger:
     """Append-only hash-chained receipts (JSONL). Tamper breaks verify()."""
 
+    _lock = threading.Lock()
+
     def __init__(self, path: str | Path):
         self.path = Path(path)
+        self.corrupt_lines = 0
 
     def entries(self) -> list[dict]:
         if not self.path.exists():
+            self.corrupt_lines = 0
             return []
-        return [json.loads(line) for line in self.path.read_text().splitlines() if line.strip()]
+        out, corrupt = [], 0
+        for line in self.path.read_text(errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                entry = json.loads(line)
+                if not isinstance(entry, dict):
+                    raise ValueError("not an object")
+                out.append(entry)
+            except (json.JSONDecodeError, ValueError):
+                corrupt += 1
+        self.corrupt_lines = corrupt
+        return out
 
     def append(self, claim: str, claim_type: str, evidence: dict, verdict: Verdict,
                duplicate_of: str | None = None) -> dict:
+        with Ledger._lock:
+            return self._append_locked(claim, claim_type, evidence, verdict, duplicate_of)
+
+    def _append_locked(self, claim, claim_type, evidence, verdict, duplicate_of) -> dict:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = self.path.with_suffix(".lock")
+        with lock_path.open("a+") as lock_fh:
+            fcntl.flock(lock_fh, fcntl.LOCK_EX)
+            return self._append_inner(claim, claim_type, evidence, verdict, duplicate_of)
+
+    def _append_inner(self, claim, claim_type, evidence, verdict, duplicate_of) -> dict:
         prev = self.entries()
         prev_hash = prev[-1]["hash"] if prev else "0" * 64
         entry = {
@@ -138,14 +184,18 @@ class Ledger:
             "prev_hash": prev_hash,
         }
         entry["hash"] = sha256_hex(prev_hash + canonical(entry))
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("a", encoding="utf-8") as fh:
             fh.write(canonical(entry) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
         return entry
 
     def verify(self) -> tuple[bool, str]:
+        entries = self.entries()
+        if self.corrupt_lines:
+            return False, f"{self.corrupt_lines} corrupt ledger line(s)"
         prev_hash = "0" * 64
-        for i, entry in enumerate(self.entries()):
+        for i, entry in enumerate(entries):
             if entry.get("prev_hash") != prev_hash:
                 return False, f"entry {i}: prev_hash mismatch"
             stored = entry.get("hash")
@@ -155,7 +205,7 @@ class Ledger:
             if sha256_hex(canonical(entry.get("evidence", {}))) != entry.get("evidence_hash"):
                 return False, f"entry {i}: evidence hash mismatch"
             prev_hash = stored
-        return True, f"chain valid, {len(self.entries())} receipt(s)"
+        return True, f"chain valid, {len(entries)} receipt(s)"
 
     def find_duplicate(self, claim: str, threshold: float = 0.8) -> dict | None:
         best, best_score = None, 0.0
@@ -164,5 +214,6 @@ class Ledger:
             if score > best_score:
                 best, best_score = entry, score
         if best is not None and best_score >= threshold:
-            return {"id": best["id"], "score": round(best_score, 3), "claim": best["claim"]}
+            return {"id": best.get("id", ""), "score": round(best_score, 3),
+                    "claim": best.get("claim", "")}
         return None
