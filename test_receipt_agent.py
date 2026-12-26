@@ -5,6 +5,7 @@ from pathlib import Path
 from receipt_agent import ACCEPTED, NEEDS_EVIDENCE, REJECTED, Ledger, evaluate
 
 GOOD = {"commit_exists": True, "pr_state": "closed", "pr_merged": True,
+        "check_runs_complete": True,
         "check_runs": [{"conclusion": "success"}, {"conclusion": "success"}]}
 
 
@@ -36,6 +37,28 @@ class EvaluateTests(unittest.TestCase):
         ev = dict(GOOD, check_runs=[{"conclusion": None}])
         self.assertEqual(evaluate("tests_pass", ev).verdict, NEEDS_EVIDENCE)
 
+    def test_skipped_only_ci_never_accepted(self):
+        for concl in ("skipped", "neutral"):
+            ev = dict(GOOD, check_runs=[{"conclusion": concl}])
+            self.assertEqual(evaluate("tests_pass", ev).verdict, NEEDS_EVIDENCE)
+
+    def test_incomplete_check_set_never_accepted(self):
+        ev = dict(GOOD, check_runs_complete=False)
+        self.assertEqual(evaluate("shipped", ev).verdict, NEEDS_EVIDENCE)
+        ev = {k: v for k, v in GOOD.items() if k != "check_runs_complete"}
+        self.assertEqual(evaluate("shipped", ev).verdict, NEEDS_EVIDENCE)
+
+    def test_malformed_evidence_fails_closed(self):
+        self.assertEqual(evaluate("tests_pass", ["x"]).verdict, NEEDS_EVIDENCE)
+        ev = dict(GOOD, check_runs="nope")
+        self.assertEqual(evaluate("tests_pass", ev).verdict, NEEDS_EVIDENCE)
+        ev = dict(GOOD, check_runs=[None])
+        self.assertEqual(evaluate("tests_pass", ev).verdict, NEEDS_EVIDENCE)
+
+    def test_merged_into_non_default_branch_needs_evidence(self):
+        ev = dict(GOOD, pr_base="throwaway", default_branch="main")
+        self.assertEqual(evaluate("shipped", ev).verdict, NEEDS_EVIDENCE)
+
 
 class LedgerTests(unittest.TestCase):
     def test_chain_and_tamper_detection(self):
@@ -50,6 +73,32 @@ class LedgerTests(unittest.TestCase):
             ledger.path.write_text(text)
             ok, _ = ledger.verify()
             self.assertFalse(ok)
+
+    def test_concurrent_appends_keep_chain_valid(self):
+        import threading
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Ledger(Path(tmp) / "receipts.jsonl")
+            threads = [threading.Thread(
+                target=ledger.append,
+                args=(f"claim {i}", "tests_pass", GOOD, evaluate("tests_pass", GOOD)))
+                for i in range(20)]
+            for t in threads: t.start()
+            for t in threads: t.join()
+            ok, msg = ledger.verify()
+            self.assertTrue(ok, msg)
+            self.assertEqual(len(ledger.entries()), 20)
+
+    def test_corrupt_line_reported_not_crash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Ledger(Path(tmp) / "receipts.jsonl")
+            ledger.append("ok", "tests_pass", GOOD, evaluate("tests_pass", GOOD))
+            with ledger.path.open("a") as fh:
+                fh.write("{not json\n")
+            ok, msg = ledger.verify()
+            self.assertFalse(ok)
+            self.assertIn("corrupt", msg)
+            ledger.append("still works", "tests_pass", GOOD, evaluate("tests_pass", GOOD))
+            self.assertEqual(len(ledger.entries()), 2)
 
     def test_duplicate_detection(self):
         with tempfile.TemporaryDirectory() as tmp:
