@@ -21,7 +21,6 @@ NEEDS_EVIDENCE = "NEEDS EVIDENCE"
 REJECTED = "REJECTED"
 
 CLAIM_TYPES = ("tests_pass", "bug_fixed", "shipped")
-_PASSING = {"success"}
 _NON_FAILING = {"success", "neutral", "skipped"}
 _FAILING = {"failure", "timed_out", "cancelled", "action_required", "startup_failure"}
 
@@ -60,6 +59,9 @@ def _check_runs(evidence: dict, checks: list[Check]) -> None:
         checks.append(Check("check_runs", "missing",
                             "check-run set incomplete (pagination not exhausted)"))
         return
+    if any(r.get("status") not in (None, "completed") for r in runs):
+        checks.append(Check("check_runs", "missing", "checks not completed"))
+        return
     conclusions = [str(r.get("conclusion") or "").lower() for r in runs]
     failed = [c for c in conclusions if c in _FAILING]
     unknown = [c for c in conclusions if c not in _NON_FAILING and c not in _FAILING]
@@ -93,11 +95,17 @@ def evaluate(claim_type: str, evidence: dict | None) -> Verdict:
     pr_state = str(evidence.get("pr_state", "")).lower()
     pr_merged = evidence.get("pr_merged")
     if claim_type in ("bug_fixed", "shipped"):
-        if pr_merged is True and pr_state == "open":
-            checks.append(Check("pr_merged", "missing", "contradictory PR state"))
-        elif pr_merged is True and evidence.get("pr_base") and \
-                evidence.get("default_branch") and \
-                evidence["pr_base"] != evidence["default_branch"]:
+        if pr_merged is True and pr_state != "closed":
+            checks.append(Check("pr_merged", "missing", "PR state not established closed"))
+        elif pr_merged is True and not evidence.get("pr_merged_at"):
+            checks.append(Check("pr_merged", "missing", "merge time not established"))
+        elif pr_merged is True and not (
+                isinstance(evidence.get("pr_base"), str) and evidence["pr_base"]
+                and isinstance(evidence.get("default_branch"), str)
+                and evidence["default_branch"]):
+            checks.append(Check("pr_merged", "missing",
+                                "base/default branch not established"))
+        elif pr_merged is True and evidence["pr_base"] != evidence["default_branch"]:
             checks.append(Check("pr_merged", "missing",
                                 f"merged into {evidence['pr_base']}, not default branch"))
         elif pr_merged is True:
@@ -149,8 +157,11 @@ class Ledger:
                 continue
             try:
                 entry = json.loads(line)
-                if not isinstance(entry, dict):
-                    raise ValueError("not an object")
+                if not isinstance(entry, dict) or not isinstance(entry.get("hash"), str) \
+                        or not isinstance(entry.get("id"), str) \
+                        or not isinstance(entry.get("claim"), str) \
+                        or not isinstance(entry.get("verdict"), dict):
+                    raise ValueError("wrong shape")
                 out.append(entry)
             except (json.JSONDecodeError, ValueError):
                 corrupt += 1
