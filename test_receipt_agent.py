@@ -69,6 +69,14 @@ class EvaluateTests(unittest.TestCase):
         del ev["default_branch"]
         self.assertEqual(evaluate("shipped", ev).verdict, NEEDS_EVIDENCE)
 
+    def test_malformed_but_truthy_evidence_never_accepted(self):
+        for ev in (dict(GOOD, pr_base=" ", default_branch=" "),
+                   dict(GOOD, pr_base="main\n", default_branch="main\n"),
+                   dict(GOOD, pr_merged_at="garbage"),
+                   dict(GOOD, pr_merged_at=123),
+                   dict(GOOD, pr_merged_at=True)):
+            self.assertEqual(evaluate("shipped", ev).verdict, NEEDS_EVIDENCE, ev)
+
 
 class LedgerTests(unittest.TestCase):
     def test_chain_and_tamper_detection(self):
