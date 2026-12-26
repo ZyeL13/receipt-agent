@@ -7,7 +7,9 @@ sleeps through a night shift.
 **Verdicts are deterministic. No LLM decides.** Evidence is fetched live
 through Sprites connectors; missing evidence never becomes ACCEPTED.
 
-- **ACCEPTED** — commit exists, PR merged (when claimed), CI checks passing
+- **ACCEPTED** — commit exists, PR merged into the default branch (required
+  for `bug_fixed`/`shipped`; a bare commit can only prove `tests_pass`),
+  complete CI check-run set with at least one genuine success
 - **NEEDS EVIDENCE** — something required is missing or unfinished
 - **REJECTED** — evidence contradicts the claim
 
@@ -18,8 +20,11 @@ through Sprites connectors; missing evidence never becomes ACCEPTED.
 2. Evidence is fetched through the **GitHub connector** (the token never
    touches the Sprite): PR merge state, commit existence, check runs.
 3. `receipt_agent.evaluate()` judges the structured evidence, fail-closed.
-4. The receipt is appended to a **hash-chained ledger** on the Sprite disk;
-   tampering with any entry breaks `verify()`.
+4. The receipt is appended to a **hash-chained ledger** on the Sprite disk.
+   Editing an entry without recomputing the chain breaks `verify()`. This is
+   tamper-evidence, not authentication: someone with disk write access can
+   rewrite or truncate history, which is why every evidence pack is also
+   archived to Box as an external copy.
 5. The evidence pack JSON is archived to **Box** through its connector.
 6. The claim is embedded into **Pinecone** (`receipt-memory`, integrated
    `multilingual-e5-large` embedding) so paraphrased duplicate claims are
@@ -34,7 +39,7 @@ Stdlib-only Python, no dependencies:
 
 ```bash
 python3 app.py            # PORT env, default 8080
-python3 -m unittest -q    # core verdict + ledger tests
+python3 -m unittest -q    # verdict, ledger, and evidence-fetch tests
 ```
 
 On a Sprite, register it as the `http` service:
@@ -45,7 +50,9 @@ fly sprites services register http --port 8080 --cwd /home/sprite/app \
 ```
 
 Connect GitHub, Box, and Pinecone in the Fly dashboard with access name
-prefix matching your Sprite, and create the Pinecone index once:
+prefix matching your Sprite, and create the Pinecone index once. Keep the
+Sprite URL private (the app itself has no auth; anyone who can reach it can
+submit claims through your connectors):
 
 ```bash
 curl -X POST "$PINECONE_GATEWAY/indexes/create-for-model" \
