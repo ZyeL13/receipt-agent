@@ -57,6 +57,20 @@ class FetchEvidenceTests(unittest.TestCase):
             ev = app.fetch_evidence("o/r", "12")
         self.assertFalse(ev["check_runs_complete"])
 
+    def test_merged_string_false_not_merged(self):
+        def fake(provider, path):
+            if "/pulls/" in path:
+                return {"state": "closed", "merged": "false", "title": "t",
+                        "base": {"ref": "main"}, "head": {"sha": "abc1234"},
+                        "merged_at": "2026-12-26T12:00:00Z"}, None, 200
+            if "check-runs" in path:
+                return {"total_count": 1, "check_runs": [
+                    {"id": 1, "conclusion": "success"}]}, None, 200
+            return {"default_branch": "main"}, None, 200
+        with patch.object(app, "gw_get", fake):
+            ev = app.fetch_evidence("o/r", "12")
+        self.assertFalse(ev["pr_merged"])
+
     def test_traversal_repo_rejected(self):
         ev = app.fetch_evidence("../..", "12")
         self.assertIn("error", ev)
