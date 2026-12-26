@@ -85,12 +85,12 @@ def fetch_evidence(repo: str, ref: str) -> dict:
         pr, err, status = gw_get("github", f"{repo_path}/pulls/{ref}")
         if isinstance(pr, dict):
             ev["pr_state"] = pr.get("state")
-            ev["pr_merged"] = bool(pr.get("merged"))
+            ev["pr_merged"] = pr.get("merged") is True
             ev["pr_title"] = pr.get("title")
             ev["pr_base"] = (pr.get("base") if isinstance(pr.get("base"), dict) else {}).get("ref")
             ev["pr_merged_at"] = pr.get("merged_at")
             sha = (pr.get("head") if isinstance(pr.get("head"), dict) else {}).get("sha")
-            if not isinstance(sha, str):
+            if not (isinstance(sha, str) and re.fullmatch(r"[0-9a-fA-F]{7,40}", sha)):
                 sha = None
             ev["commit_exists"] = bool(sha)
         elif status == 404:
@@ -102,7 +102,12 @@ def fetch_evidence(repo: str, ref: str) -> dict:
         commit, err, status = gw_get("github", f"{repo_path}/commits/{quote(ref, safe='')}")
         if isinstance(commit, dict):
             ev["commit_exists"] = True
-            sha = commit.get("sha") if isinstance(commit.get("sha"), str) else None
+            sha = commit.get("sha")
+            if not (isinstance(sha, str) and re.fullmatch(r"[0-9a-fA-F]{7,40}", sha)
+                    and sha.lower().startswith(ref.lower())):
+                ev["commit_exists"] = False
+                ev["error"] = "returned commit does not match requested ref"
+                sha = None
             inner = commit.get("commit") if isinstance(commit.get("commit"), dict) else {}
             ev["commit_message"] = str(inner.get("message") or "")[:200]
         elif status == 404:
