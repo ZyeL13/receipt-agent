@@ -5,6 +5,8 @@ from pathlib import Path
 from receipt_agent import ACCEPTED, NEEDS_EVIDENCE, REJECTED, Ledger, evaluate
 
 GOOD = {"commit_exists": True, "pr_state": "closed", "pr_merged": True,
+        "pr_base": "main", "default_branch": "main",
+        "pr_merged_at": "2026-12-26T12:00:00Z",
         "check_runs_complete": True,
         "check_runs": [{"conclusion": "success"}, {"conclusion": "success"}]}
 
@@ -57,6 +59,14 @@ class EvaluateTests(unittest.TestCase):
 
     def test_merged_into_non_default_branch_needs_evidence(self):
         ev = dict(GOOD, pr_base="throwaway", default_branch="main")
+        self.assertEqual(evaluate("shipped", ev).verdict, NEEDS_EVIDENCE)
+
+    def test_missing_branch_evidence_never_accepted(self):
+        for drop in ("pr_base", "default_branch", "pr_merged_at", "pr_state"):
+            ev = {k: v for k, v in GOOD.items() if k != drop}
+            self.assertEqual(evaluate("shipped", ev).verdict, NEEDS_EVIDENCE, drop)
+        ev = dict(GOOD, pr_base="throwaway")
+        del ev["default_branch"]
         self.assertEqual(evaluate("shipped", ev).verdict, NEEDS_EVIDENCE)
 
 
