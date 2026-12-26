@@ -36,8 +36,10 @@ def gateway_base(provider: str) -> str | None:
             data = json.load(r)
     except Exception:
         return None
-    for conn in data.get("connections", []):
-        if conn.get("provider") != provider:
+    if not isinstance(data, dict):
+        return None
+    for conn in data.get("connections") or []:
+        if not isinstance(conn, dict) or conn.get("provider") != provider:
             continue
         base = conn.get("gateway_base_url")
         if base:
@@ -47,44 +49,62 @@ def gateway_base(provider: str) -> str | None:
 
 
 def gw_get(provider: str, path: str):
+    """Returns (data, error, http_status). 404 is evidence; anything else
+    is an infrastructure gap and must not stamp REJECTED."""
     base = gateway_base(provider)
     if not base:
-        return None, "connector not connected"
+        return None, "connector not connected", None
     req = urllib.request.Request(base + path, headers={
         "Accept": "application/json", "User-Agent": "receipt-agent/0.1"})
     try:
         with urllib.request.urlopen(req, timeout=20) as r:
-            return json.load(r), None
+            return json.load(r), None, r.status
     except urllib.error.HTTPError as e:
-        return None, f"HTTP {e.code}"
+        if e.code in (401, 403, 404, 410) and provider != "github":
+            _cache.pop(provider, None)
+        return None, f"HTTP {e.code}", e.code
     except Exception as e:  # noqa: BLE001 - surface as evidence gap
-        return None, str(e)
+        _cache.pop(provider, None)
+        return None, str(e), None
 
 
 def fetch_evidence(repo: str, ref: str) -> dict:
     """repo = owner/name; ref = PR number or commit SHA."""
     ev: dict = {"repo": repo, "ref": ref}
-    if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo or ""):
+    parts = (repo or "").split("/")
+    if len(parts) != 2 or not all(re.fullmatch(r"[A-Za-z0-9][\w.-]*", x) for x in parts):
         ev["error"] = "repo must look like owner/name"
         return ev
+    owner, name = (quote(x, safe="") for x in parts)
+    repo_path = f"/repos/{owner}/{name}"
+    meta, _, _ = gw_get("github", repo_path)
+    if isinstance(meta, dict):
+        ev["default_branch"] = meta.get("default_branch")
     sha = None
     if ref.isdigit():
-        pr, err = gw_get("github", f"/repos/{repo}/pulls/{ref}")
+        pr, err, status = gw_get("github", f"{repo_path}/pulls/{ref}")
         if pr:
             ev["pr_state"] = pr.get("state")
             ev["pr_merged"] = bool(pr.get("merged"))
             ev["pr_title"] = pr.get("title")
+            ev["pr_base"] = (pr.get("base") or {}).get("ref")
+            ev["pr_merged_at"] = pr.get("merged_at")
             sha = (pr.get("head") or {}).get("sha")
             ev["commit_exists"] = bool(sha)
+        elif status == 404:
+            ev["error"] = "PR not found"
+            ev["commit_exists"] = False
         else:
             ev["error"] = f"PR fetch failed: {err}"
-            ev["commit_exists"] = False
     elif re.fullmatch(r"[0-9a-fA-F]{7,40}", ref or ""):
-        commit, err = gw_get("github", f"/repos/{repo}/commits/{ref}")
-        ev["commit_exists"] = bool(commit)
+        commit, err, status = gw_get("github", f"{repo_path}/commits/{quote(ref, safe='')}")
         if commit:
+            ev["commit_exists"] = True
             sha = commit.get("sha")
             ev["commit_message"] = (commit.get("commit") or {}).get("message", "")[:200]
+        elif status == 404:
+            ev["commit_exists"] = False
+            ev["error"] = "commit not found"
         else:
             ev["error"] = f"commit fetch failed: {err}"
     else:
@@ -92,15 +112,31 @@ def fetch_evidence(repo: str, ref: str) -> dict:
         return ev
     if sha:
         ev["sha"] = sha
-        runs, err = gw_get("github", f"/repos/{repo}/commits/{sha}/check-runs")
-        if runs is not None:
-            ev["check_runs"] = [
-                {"name": r.get("name"), "conclusion": r.get("conclusion"),
-                 "status": r.get("status")}
-                for r in runs.get("check_runs", [])
-            ]
-        else:
-            ev["check_runs_error"] = err
+        runs, total, complete = [], None, False
+        for page in range(1, 21):
+            data, err, _ = gw_get(
+                "github",
+                f"{repo_path}/commits/{quote(sha, safe='')}/check-runs"
+                f"?per_page=100&page={page}")
+            if not isinstance(data, dict):
+                ev["check_runs_error"] = err
+                break
+            total = data.get("total_count", total)
+            batch = data.get("check_runs") or []
+            runs.extend(batch)
+            if total is not None and len(runs) >= total:
+                complete = True
+                break
+            if not batch:
+                complete = total is not None and len(runs) >= total
+                break
+        ev["check_runs"] = [
+            {"name": r.get("name"), "conclusion": r.get("conclusion"),
+             "status": r.get("status")}
+            for r in runs if isinstance(r, dict)
+        ]
+        ev["check_runs_total"] = total
+        ev["check_runs_complete"] = complete and len(ev["check_runs"]) == len(runs)
     return ev
 
 
@@ -221,10 +257,11 @@ def render(result_html: str = "") -> bytes:
     ok, msg = LEDGER.verify()
     rows = []
     for e in reversed(LEDGER.entries()[-10:]):
-        v = e["verdict"]["verdict"]
+        v = str((e.get("verdict") or {}).get("verdict", "UNKNOWN"))
         rows.append(
-            f"<div class=receipt><b class='{v.split()[0]}'>{html.escape(v)}</b> "
-            f"{html.escape(e['claim'][:90])} <code>{e['id']}</code></div>")
+            f"<div class=receipt><b class='{html.escape(v.split()[0])}'>{html.escape(v)}</b> "
+            f"{html.escape(str(e.get('claim', ''))[:90])} "
+            f"<code>{html.escape(str(e.get('id', '')))}</code></div>")
     page = PAGE.format(result=result_html,
                        ledger_status=html.escape(("✅ " if ok else "❌ ") + msg),
                        receipts="".join(rows) or "<div class=receipt>no receipts yet</div>")
@@ -246,16 +283,23 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
-        length = int(self.headers.get("Content-Length", 0))
-        form = parse_qs(self.rfile.read(length).decode())
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+        except ValueError:
+            length = 0
+        if length < 0 or length > 65536:
+            self.send_response(413); self.end_headers()
+            self.wfile.write(b"request too large")
+            return
+        form = parse_qs(self.rfile.read(length).decode("utf-8", "replace"))
         get = lambda k: (form.get(k) or [""])[0].strip()  # noqa: E731
-        out = audit(get("claim"), get("claim_type"), get("repo"), get("ref"))
+        out = audit(get("claim")[:2000], get("claim_type"), get("repo")[:200], get("ref")[:100])
         v = out["verdict"]["verdict"]
         checks = "".join(
             f"<li>{'✅' if c['status']=='pass' else '❌' if c['status']=='fail' else '❓'} "
             f"<b>{html.escape(c['name'])}</b>: {html.escape(c['detail'])}</li>"
             for c in out["verdict"]["checks"])
-        dup = (f"<div>⚠️ duplicate of receipt <code>{out['duplicate']['id']}</code> "
+        dup = (f"<div>⚠️ duplicate of receipt <code>{html.escape(str(out['duplicate']['id']))}</code> "
                f"(similarity {out['duplicate']['score']})</div>") if out["duplicate"] else ""
         box = (f"<div>📦 evidence pack archived to Box: <code>{html.escape(str(out['box'].get('name')))}</code></div>"
                if out["box"].get("archived")
